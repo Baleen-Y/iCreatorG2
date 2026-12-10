@@ -204,19 +204,24 @@ jobs:
     name: Create Prerelease
     needs: [prerelease, build]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' || inputs.publish_prerelease
+    if: ${{ !cancelled() && needs.prerelease.result == 'success' && (github.event_name == 'push' || inputs.publish_prerelease) }}
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outcome == 'success' }}
 
     steps:
-      - name: Download all artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: build-*
           path: artifacts
 
       - name: Prepare release files
+        id: files
+        shell: bash
         run: |
-          mkdir -p release_files
+          mkdir -p artifacts release_files
           find artifacts -type f \( \
             -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o \
             -name "*.zip" -o -name "*.AppImage" -o -name "*.pkg" -o \
@@ -224,16 +229,17 @@ jobs:
             -name "latest*.yml" \
           \) -exec cp {} release_files/ \;
 
-          echo "Release files:"
-          ls -la release_files/
-
-          echo "Checking for pkg files in all artifacts:"
-          find artifacts -name "*.pkg" -ls || echo "No pkg files found"
-
-          echo "All artifact contents:"
-          find artifacts -type f -name "*" | head -20
+          installer=$(find release_files -type f ! -name "latest*.yml" -size +0c -print -quit)
+          if [ -n "$installer" ]; then
+            echo "has_installers=true" >> "$GITHUB_OUTPUT"
+            ls -lh release_files/
+          else
+            echo "::notice::No platform installers are available to publish."
+          fi
 
       - name: Create GitHub Release
+        id: publish
+        if: steps.files.outputs.has_installers == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.prerelease.outputs.version }}
@@ -247,10 +253,8 @@ jobs:
 
             This is a prerelease version of ${{ needs.prerelease.outputs.product-name }}.
 
-            ### 📦 Available Downloads
-            - **Windows**: `.exe`, `.msi` files
-            - **macOS**: `.dmg`, `.pkg` files  
-            - **Linux**: `.AppImage`, `.deb`, `.rpm` files
+            The Assets section contains the available installers.
+            See the [Actions run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for per-platform results.
 
             ### ⚠️ Note
             This is a prerelease version and may contain bugs. Please report any issues.
@@ -262,8 +266,9 @@ jobs:
 
   cleanup:
     name: Cleanup
-    needs: [release]
+    needs: [build, release]
     runs-on: ubuntu-latest
+    if: needs.build.result == 'success' && needs.release.outputs.published == 'true'
     permissions:
       contents: write
 
