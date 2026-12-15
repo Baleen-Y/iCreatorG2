@@ -35,11 +35,16 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
+          # ls-remote matches ref suffixes too (e.g. refs/remotes/origin/HEAD).
           for delay in 0 10 30; do
             sleep "$delay"
-            if sha=$(git ls-remote --exit-code "$GIT_ADDRESS" HEAD | cut -f1); then break; fi
+            if sha=$(git ls-remote --exit-code "$GIT_ADDRESS" HEAD | awk '$2 == "HEAD" { print $1 }') &&
+               [[ "$sha" =~ ^[a-f0-9]{40}$ ]]; then
+              break
+            fi
+            sha=
           done
-          [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Source commit unavailable"; exit 1; }
+          [[ -n "$sha" ]] || { echo "::error::Cannot resolve a unique HEAD in the source repository"; exit 1; }
           echo "Source commit: $sha" >> "$GITHUB_STEP_SUMMARY"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           matrix=$(jq -ce --arg platform "$PLATFORM" '
