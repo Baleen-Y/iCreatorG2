@@ -1,10 +1,16 @@
 name: Prerelease
+run-name: Build ${{ inputs.platform || 'all' }} • ${{ (github.event_name == 'push' || inputs.publish_prerelease) && 'publish' || 'artifacts only' }}
 
 on:
   push:
     branches: [main, develop]
   workflow_dispatch:
     inputs:
+      platform:
+        description: Build just one platform, or all platforms
+        type: choice
+        options: [all, macos, windows, linux]
+        default: all
       publish_prerelease:
         description: Publish the installers to GitHub Releases
         type: boolean
@@ -13,96 +19,85 @@ on:
 permissions:
   contents: read
 
-env:
-  NODE_VERSION: 20
-  PYTHON_VERSION: '3.8'
-
 jobs:
   prerelease:
-    name: Prerelease Check
+    name: Resolve source and platforms
     runs-on: ubuntu-latest
-
     outputs:
-      version: ${{ steps.package.outputs.version }}
-      product-name: ${{ steps.package.outputs.product_name }}
-      source-sha: ${{ steps.source.outputs.sha }}
-
+      sha: ${{ steps.source.outputs.sha }}
+      matrix: ${{ steps.source.outputs.matrix }}
     steps:
-      - name: Resolve source commit
+      - name: Pin a single application commit for every platform
         id: source
         env:
           GIT_ADDRESS: ${{ secrets.GIT_ADDRESS }}
+          PLATFORM: ${{ inputs.platform || 'all' }}
         shell: bash
         run: |
-          git clone --depth 1 "$GIT_ADDRESS" source
-          source_sha=$(git -C source rev-parse HEAD)
-          echo "Source commit: $source_sha"
-          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - name: Get package info
-        id: package
-        working-directory: source
-        shell: bash
-        run: |
-          node <<'NODE' >> "$GITHUB_OUTPUT"
-          const { version, productName, name } = require('./package.json')
-          console.log('version=' + version)
-          console.log('product_name=' + (productName || name))
-          NODE
+          set -eo pipefail
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if sha=$(git ls-remote --exit-code "$GIT_ADDRESS" HEAD | cut -f1); then break; fi
+          done
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || { echo "::error::Source commit unavailable"; exit 1; }
+          echo "Source commit: $sha" >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          matrix=$(jq -ce --arg platform "$PLATFORM" '
+            {include: map(select($platform == "all" or .platform == $platform))}
+            | select(.include | length > 0)
+          ' <<'JSON'
+          [
+            {"platform":"macos","os":"macos-15-intel","artifact":"build-darwin-x64","installer":".dmg"},
+            {"platform":"windows","os":"windows-latest","artifact":"build-win32-x64","installer":".exe"},
+            {"platform":"linux","os":"ubuntu-24.04","artifact":"build-linux-x64","installer":".AppImage"}
+          ]
+          JSON
+          )
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build (${{ matrix.os }})
-    needs: [prerelease]
+    name: Build (${{ matrix.platform }})
+    needs: prerelease
     runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prerelease.outputs.matrix) }}
     defaults:
       run:
         working-directory: source
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux
-            arch: x64
-            installer: '*.AppImage'
-          # The Python 3.8 macOS artifact is x64.
-          - os: macos-15-intel
-            platform: darwin
-            arch: x64
-            installer: '*.dmg'
-          - os: windows-latest
-            platform: win32
-            arch: x64
-            installer: '*.exe'
-
+    env:
+      SOURCE_SHA: ${{ needs.prerelease.outputs.sha }}
+      PLATFORM: ${{ matrix.platform }}
+      BACKUP_KEY: installer-v1-${{ github.run_id }}-${{ matrix.platform }}-${{ github.run_attempt }}
+      NODE_VERSION: '20'
+      PYTHON_VERSION: '3.8'
     steps:
-      - name: Check out source commit
+      - name: Check out the pinned source
         working-directory: .
         env:
           GIT_ADDRESS: ${{ secrets.GIT_ADDRESS }}
-          SOURCE_SHA: ${{ needs.prerelease.outputs.source-sha }}
         shell: bash
         run: |
           git init --quiet source
-          git -C source fetch --depth 1 "$GIT_ADDRESS" "$SOURCE_SHA"
-          git -C source checkout --detach FETCH_HEAD
-          test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+          for delay in 0 10 30 60; do
+            sleep "$delay"
+            if git -C source fetch --depth 1 "$GIT_ADDRESS" "$SOURCE_SHA"; then
+              git -C source checkout --detach FETCH_HEAD
+              test "$(git -C source rev-parse HEAD)" = "$SOURCE_SHA"
+              exit 0
+            fi
+          done
+          exit 1
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: source/package-lock.json
 
       - name: Setup Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -115,7 +110,7 @@ jobs:
           ELECTRON_BUILDER_CACHE: ~/.cache/electron-builder
 
       - name: Build for Windows
-        if: matrix.platform == 'win32'
+        if: matrix.platform == 'windows'
         run: |
           echo "Building for Windows..."
           npm run win
@@ -132,7 +127,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build for macOS (Pure)
-        if: matrix.platform == 'darwin'
+        if: matrix.platform == 'macos'
         run: |
           echo "Building pure macOS version..."
           npm run build:pure
@@ -140,141 +135,160 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build macOS DMG
-        if: matrix.platform == 'darwin'
+        if: matrix.platform == 'macos'
         run: |
           echo "Building macOS DMG..."
           node mac-config/patch-dmg.js
           npx --no-install electron-builder build --mac --universal --publish never
           git restore -- package.json
 
-      - name: Build macOS MAS
-        if: matrix.platform == 'darwin'
+      - name: Build optional macOS App Store package
+        id: mas
+        if: matrix.platform == 'macos'
+        continue-on-error: true
+        shell: bash
         run: |
-          echo "Building macOS App Store version..."
+          trap 'git restore -- package.json' EXIT
           node mac-config/patch-mas.js
           npx --no-install electron-builder build --mac --universal --publish never
-          git restore -- package.json
-          # 检查并移动pkg文件
-          echo "Checking for pkg files..."
-          if [ -d "build/mas-universal" ]; then
-            echo "Found mas-universal directory, checking for pkg files..."
-            find build/mas-universal -name "*.pkg" -type f -exec mv {} build/ \; 2>/dev/null || true
-          fi
-          if [ -d "build/mas" ]; then
-            echo "Found mas directory, checking for pkg files..."
-            find build/mas -name "*.pkg" -type f -exec mv {} build/ \; 2>/dev/null || true
-          fi
-          # 列出所有构建产物
-          echo "All build artifacts after MAS build:"
-          find build -name "*.pkg" -type f || echo "No pkg files found"
-        continue-on-error: true # MAS构建可能因证书问题失败
 
-      - name: Verify installer
-        env:
-          INSTALLER_PATTERN: ${{ matrix.installer }}
-        run: |
-          ls -la build/
-          installer=$(find build -maxdepth 1 -type f -name "$INSTALLER_PATTERN" -size +0c -print -quit)
-          if [ -z "$installer" ]; then
-            echo "::error::No installer matching $INSTALLER_PATTERN was created"
-            exit 1
-          fi
+      - name: Report optional MAS failure
+        if: steps.mas.outcome == 'failure'
+        run: echo '::warning::The optional MAS package failed. The verified DMG will still be saved.'
+
+      - name: Stage only verified installers and update files
+        working-directory: .
         shell: bash
+        env:
+          REQUIRED: ${{ matrix.installer }}
+        run: |
+          node <<'NODE'
+          const fs = require('fs'), path = require('path')
+          const {PLATFORM, REQUIRED, SOURCE_SHA, GITHUB_RUN_ID} = process.env
+          const dir = 'source/build'
+          const destination = 'bundle/' + PLATFORM
+          const version = JSON.parse(fs.readFileSync('source/package.json', 'utf8')).version
+          if (!/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$/.test(version)) throw Error('Bad version')
+          fs.mkdirSync(destination, {recursive: true})
+          for (const folder of [dir, dir+'/mas-universal', dir+'/mas']) {
+            if (!fs.existsSync(folder)) continue
+            for (const entry of fs.readdirSync(folder, {withFileTypes: true})) {
+              const file = entry.name
+              if (!entry.isFile() || !/(?:\.(?:exe|msi|dmg|zip|AppImage|pkg|deb|rpm|apk)$|^latest.*\.yml$)/.test(file)) continue
+              if (folder !== dir && !file.endsWith('.pkg')) continue
+              const src = path.join(folder, file)
+              if (!fs.statSync(src).size) continue
+              const target = path.join(destination, file)
+              try { fs.linkSync(src, target) } catch (e) {
+                if (!['EPERM', 'EXDEV', 'ENOTSUP', 'EACCES'].includes(e.code)) throw e
+                fs.copyFileSync(src, target, fs.constants.COPYFILE_EXCL)
+              }
+            }
+          }
+          const files = fs.readdirSync(destination)
+          if (!files.some(f => f.endsWith(REQUIRED))) throw Error('Missing installer: '+REQUIRED)
+          fs.writeFileSync(path.join(destination,'build-info.json'), JSON.stringify({
+            version, platform: PLATFORM, run: GITHUB_RUN_ID, source: SOURCE_SHA, files
+          }))
+          console.log(PLATFORM, version, files)
+          NODE
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-${{ matrix.platform }}-${{ matrix.arch }}
-          path: |
-            source/build/*.exe
-            source/build/*.msi
-            source/build/*.dmg
-            source/build/*.zip
-            source/build/*.AppImage
-            source/build/*.pkg
-            source/build/mas/*.pkg
-            source/build/*.deb
-            source/build/*.rpm
-            source/build/*.apk
-            source/build/latest*.yml
-          retention-days: 7
+      # Keep the runner and its signed files alive across transient storage/DNS errors.
+      - name: Store installers (1 of 3)
+        id: upload
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: &installer
+          name: ${{ matrix.artifact }}-r${{ github.run_attempt }}
+          path: bundle/${{ matrix.platform }}/
+          compression-level: 0
           if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+      - name: Wait before retry
+        if: steps.upload.outcome == 'failure'
+        shell: bash
+        run: sleep 15
+
+      - name: Store installers (2 of 3)
+        id: retry
+        if: steps.upload.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *installer
+
+      - name: Wait before final retry
+        if: steps.retry.outcome == 'failure'
+        shell: bash
+        run: sleep 45
+
+      - name: Store installers (3 of 3)
+        id: last
+        if: steps.retry.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: *installer
+
+      # Avoid duplicating large installers in the cache on healthy runs.
+      - name: Save emergency copy in the Actions cache
+        if: steps.last.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bundle/${{ matrix.platform }}
+          key: ${{ env.BACKUP_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Verify emergency copy exists
+        id: backup
+        if: steps.last.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bundle/${{ matrix.platform }}
+          key: ${{ env.BACKUP_KEY }}
+          enableCrossOsArchive: true
+          lookup-only: true
+
+      - name: Report recovery options
+        shell: bash
+        working-directory: .
+        env:
+          NEEDS_CACHE: ${{ steps.last.outcome == 'failure' }}
+          CACHE_HIT: ${{ steps.backup.outputs.cache-hit }}
+        run: |
+          if [[ "$NEEDS_CACHE" == true ]]; then
+            if [[ "$CACHE_HIT" != true ]]; then
+              echo "::error::Neither storage path saved the installers. Rebuild only $PLATFORM."
+              exit 1
+            fi
+            echo "::warning::Artifacts unavailable. A temporary cache copy was saved. Publish promptly."
+          fi
+          echo "[$PLATFORM — Re-upload installers]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/reupload.yml) · Source run **$GITHUB_RUN_ID**" >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    name: Create Prerelease
+    name: Publish available installers
     needs: [prerelease, build]
-    runs-on: ubuntu-latest
     if: ${{ !cancelled() && needs.prerelease.result == 'success' && (github.event_name == 'push' || inputs.publish_prerelease) }}
     permissions:
+      actions: read
       contents: write
-    outputs:
-      published: ${{ steps.publish.outcome == 'success' }}
-
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: build-*
-          path: artifacts
-
-      - name: Prepare release files
-        id: files
-        shell: bash
-        run: |
-          mkdir -p artifacts release_files
-          find artifacts -type f \( \
-            -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o \
-            -name "*.zip" -o -name "*.AppImage" -o -name "*.pkg" -o \
-            -name "*.deb" -o -name "*.rpm" -o -name "*.apk" -o \
-            -name "latest*.yml" \
-          \) -exec cp {} release_files/ \;
-
-          installer=$(find release_files -type f ! -name "latest*.yml" -size +0c -print -quit)
-          if [ -n "$installer" ]; then
-            echo "has_installers=true" >> "$GITHUB_OUTPUT"
-            ls -lh release_files/
-          else
-            echo "::notice::No platform installers are available to publish."
-          fi
-
-      - name: Create GitHub Release
-        id: publish
-        if: steps.files.outputs.has_installers == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.prerelease.outputs.version }}
-          name: ${{ needs.prerelease.outputs.product-name }} v${{ needs.prerelease.outputs.version }}
-          draft: false
-          prerelease: true
-          fail_on_unmatched_files: true
-          generate_release_notes: true
-          body: |
-            ## 🚀 Prerelease v${{ needs.prerelease.outputs.version }}
-
-            This is a prerelease version of ${{ needs.prerelease.outputs.product-name }}.
-
-            The Assets section contains the available installers.
-            See the [Actions run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for per-platform results.
-
-            ### ⚠️ Note
-            This is a prerelease version and may contain bugs. Please report any issues.
-
-            ---
-            Built with ❤️ by GitHub Actions
-          files: release_files/*
-          token: ${{ secrets.GITHUB_TOKEN }}
+    uses: ./.github/workflows/reupload.yml
+    with:
+      platform: ${{ inputs.platform || 'all' }}
 
   cleanup:
     name: Cleanup
     needs: [build, release]
     runs-on: ubuntu-latest
-    if: needs.build.result == 'success' && needs.release.outputs.published == 'true'
+    if: (github.event_name == 'push' || inputs.platform == 'all') && needs.build.result == 'success' && needs.release.result == 'success'
     permissions:
       contents: write
 
     steps:
       - name: Delete old prereleases
-        uses: actions/github-script@v7
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const releases = await github.rest.repos.listReleases({
@@ -287,7 +301,7 @@ jobs:
             // 保留最新的5个预发布版本
             if (prereleases.length > 5) {
               const toDelete = prereleases.slice(5);
-              
+
               for (const release of toDelete) {
                 console.log(`Deleting prerelease: ${release.tag_name}`);
                 await github.rest.repos.deleteRelease({
